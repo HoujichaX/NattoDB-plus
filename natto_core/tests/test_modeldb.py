@@ -18,6 +18,10 @@
  Y7 分野を変えても使える(診療所モデル): 患者の氏名・生年月日・保険証番号・診察メモ(要配慮)・レントゲン画像(大きなデータ)を
     add_* で組み、check() が空。DBから作ったテンプレートと blob_kinds で Natto を動かし、5人の患者で、全用途の引き出しが
     期待と完全に一致する。診察メモは、診察記録の用途だけで返る。レントゲン画像は、バイト列まで一致。
+ Y12 打ち間違えたパス: ModelDB(無いパス) は FileNotFoundError で止まり、ファイルを残さない。
+ Y13 作るのは明示: create=True のときだけ作る。作った後は create なしで開ける。
+ Y14 別のデータベース: モデルDBでないファイルに向けると断り、そこへ表を足さない。
+ Y15 sqlite ですらないファイル: 断る。
  Y8 同梱ファイル: models/model{B,C,D,E}.sqlite を読むと、check() が空で、build で作り直したものと、中身が一致する(同梱が古くない)。
     DBから作ったテンプレートで、モデルEの100人×44用途が、期待と完全に一致する。
  Y9 往復の検出力: 順序を捨てる読み込み(並べ替える版)は、Y1 に失敗する。
@@ -99,7 +103,7 @@ class TestRoundTrip(Fx):
 
 class TestCheck(Fx):
     def base(self):
-        m = ModelDB(self.path(), "t")
+        m = ModelDB(self.path(), "t", create=True)
         m.add_item("A1", "甲")
         m.add_item("A2", "乙")
         m.add_purpose("Q1", "用途1")
@@ -178,7 +182,7 @@ class TestNoPersonalData(Fx):
 
 class TestOtherDomain(Fx):
     def test_Y7_clinic(self):
-        with ModelDB(self.path("clinic.sqlite"), "診療所モデル") as m:
+        with ModelDB(self.path("clinic.sqlite"), "診療所モデル", create=True) as m:
             for i, n, s, b in [("C1", "氏名", 0, 0), ("C2", "生年月日", 0, 0), ("C3", "保険証番号", 0, 0),
                                ("C4", "診察メモ", 1, 0), ("C5", "レントゲン画像", 1, 1)]:
                 m.add_item(i, n, sensitive=s, blob=b)
@@ -201,6 +205,52 @@ class TestOtherDomain(Fx):
                     if q not in ("R3", "R4"):
                         self.assertNotIn(k, p.pull(hh, q, 9_000_000))
         n.close()
+
+
+class TestOpening(Fx):
+    """モデルDBを開くとき(既にあるものを開くのが既定。作るのは create=True)。"""
+
+    def test_Y12_missing_path_is_refused_and_no_file_is_made(self):
+        """打ち間違えたパスに、空のモデルDBを作らない。"""
+        path = self.path("typo.sqlite")
+        with self.assertRaises(FileNotFoundError) as cm:
+            ModelDB(path)
+        self.assertIn("create=True", str(cm.exception))
+        self.assertFalse(os.path.exists(path))      # ファイルを残さない
+
+    def test_Y13_creating_is_explicit(self):
+        path = self.path("new.sqlite")
+        with ModelDB(path, "新しいモデル", create=True) as m:
+            m.add_item("N1", "姓")
+        self.assertTrue(os.path.exists(path))
+        with ModelDB(path) as m:                    # 2回目は create なしで開ける
+            self.assertEqual(m.items, {"N1": "姓"})
+
+    def test_Y14_another_database_is_refused_without_touching_it(self):
+        """別のデータベースに向けても、そこへ表を足さない。"""
+        other = self.path("other.sqlite")
+        with contextlib.closing(sqlite3.connect(other)) as db:
+            db.execute("CREATE TABLE boxes(box_id BLOB)")
+            db.execute("CREATE TABLE meta(k TEXT, v TEXT)")
+            db.commit()
+        before = self._tables(other)
+        with self.assertRaises(ValueError) as cm:
+            ModelDB(other)
+        self.assertIn("モデルDBではない", str(cm.exception))
+        self.assertEqual(self._tables(other), before)    # 表が増えていない
+
+    def test_Y15_a_non_sqlite_file_is_refused(self):
+        path = self.path("notes.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("これはデータベースではない\n" * 100)
+        with self.assertRaises(ValueError):
+            ModelDB(path)
+
+    @staticmethod
+    def _tables(path):
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            return {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 class TestShipped(Fx):
