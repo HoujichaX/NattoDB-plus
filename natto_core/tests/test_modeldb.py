@@ -204,7 +204,25 @@ class TestOtherDomain(Fx):
 
 
 class TestShipped(Fx):
+    """同梱された sqlite を確かめる。
+
+    models/*.sqlite は配布物に同梱していない(本体の NattoDB も「未同梱」を明記して
+    いる)。無い場所でこれを失敗にすると、クローンしただけの人が pytest で落ちる
+    ——基準は残したまま、ファイルがある時だけ確かめる形にする。
+    """
+
+    @staticmethod
+    def shipped(key):
+        return os.path.join(ROOT, "models", key + ".sqlite")
+
+    def need_shipped(self, *keys):
+        missing = [k for k in keys if not os.path.exists(self.shipped(k))]
+        if missing:
+            raise unittest.SkipTest(
+                f"同梱の sqlite が無い(配布物には含めていない): {missing}")
+
     def test_Y8_shipped_files(self):
+        self.need_shipped("modelB", "modelC", "modelD", "modelE")
         modeldb.build(os.path.join(self.dir, "fresh"))
         for key in "modelB modelC modelD modelE".split():
             path = os.path.join(ROOT, "models", key + ".sqlite")
@@ -218,6 +236,7 @@ class TestShipped(Fx):
                 self.assertEqual(m.check(), [])
 
     def test_Y8b_model_E_through_db_template(self):
+        self.need_shipped("modelE")
         people = B.make_people_e()
         with ModelDB(os.path.join(ROOT, "models", "modelE.sqlite")) as m:
             tpl, blob, need = m.template(), m.blob_kinds, m.need

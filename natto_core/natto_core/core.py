@@ -54,6 +54,26 @@ class Lexicon:
             self._save()
         return self.map[purpose]
 
+    def names(self, prefix=None, exclude_prefix=None):
+        """登録されている名前を返す。prefix で絞り、exclude_prefix で除く。
+
+        呼ぶ側が self.map を直接走査せずに済むようにするための手順。
+        語彙表を通信の先に置けるようにするには、内側を直接触らせないことが要る。
+        """
+        out = [n for n in self.map
+               if (prefix is None or n.startswith(prefix))
+               and (exclude_prefix is None or not n.startswith(exclude_prefix))]
+        return sorted(out)
+
+    def rename(self, old_name, new_name) -> None:
+        """名前だけ付け替える(記号は変えない)。呼ぶ側が重複を確かめてから呼ぶこと。"""
+        if self.read_only:
+            raise PermissionError("読み取り専用の語彙表は付け替えられない")
+        if old_name not in self.map:
+            raise ValueError(f"登録されていない名前: {old_name}")
+        self.map[new_name] = self.map.pop(old_name)
+        self._save()
+
     def name(self, sym):
         for k, v in self.map.items():
             if v == sym:

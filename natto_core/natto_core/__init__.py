@@ -11,5 +11,8 @@ __all__ = ["Natto", "Template", "Vault", "Linker", "Lexicon", "WAIT",
            "BoxPurposes", "BoxKeyIssuer", "BoxWriter", "BoxReader", "BoxConsent",
            "BoxEraser", "BoxGrant", "BoxReconcile", "generate_master_key", "measure_fragments", "size_for",
            "SplitRules", "BoxIngest",
+    "PlaceServer", "RemoteVault", "RemoteLinker", "RemoteLexicon",
            "MapStore", "MapIssuer", "MapReader", "MapResult",
            "ROLES", "ENGINEER", "MANAGER", "STAFF"]
+from .place_service import (PlaceServer, RemoteVault, RemoteLinker,   # noqa: E402
+                           RemoteLexicon)

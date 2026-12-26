@@ -190,7 +190,7 @@ class BoxVault:
     """箱の保管庫: 断片とアンカーだけ。どのキーワードのアイテムかを知らない。"""
 
     def __init__(self, path, sub_slot_size=None, sub_slots_per_box=None, read_only=False,
-                 record_intent=None, anchor_placement=None):
+                 record_intent=None, anchor_placement=None, shared=False):
         """区画の大きさは、このファイルを最初に作る時に決めて、ファイルの中(meta表)に
         書いておく。2回目以降に開く時は、ファイルに書かれている値を使う(渡さなくてよい)。
         違う値を渡されたら、黙って従わずにエラーにする——区画の大きさが食い違ったまま
@@ -200,10 +200,13 @@ class BoxVault:
         突き抜けて vault.put(...) を呼んでも書けない(権限の確認ではなく、書く手段が無い)。
         既に在るファイルにしか使えない。"""
         self.read_only = read_only
+        # shared=True は「複数のつながりから使う」指定。sqlite の接続はスレッドに
+        # 縛られているので、通信の先に置くときはこれが要る(PlaceServer が順番に通す)。
         if read_only:
-            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                                      check_same_thread=not shared)
         else:
-            self.db = sqlite3.connect(path)
+            self.db = sqlite3.connect(path, check_same_thread=not shared)
             self.db.execute("PRAGMA secure_delete=ON")  # 消した行の中身を、ファイルの中でも塗りつぶす
             self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
             self.db.execute(
@@ -398,6 +401,16 @@ class BoxVault:
         """予定を書き終えたので、記録を消す(commit は呼ぶ側)。"""
         self.db.execute("DELETE FROM pending WHERE item_id=?", (item_id,))
 
+    def counts(self) -> dict:
+        """箱の数と断片の数(整理が要るかの判断材料)。中身は返さない。"""
+        return {"boxes": self.db.execute("SELECT COUNT(*) FROM boxes").fetchone()[0],
+                "items": self.db.execute("SELECT COUNT(*) FROM items").fetchone()[0]}
+
+    def all_anchors(self):
+        """全断片の (item_id, アンカーのJSON) を返す。値そのものは返さない。
+        照合と鍵の入れ替えに要る——窓口が箱の内側に生SQLで手を伸ばさずに済むように。"""
+        return self.db.execute("SELECT item_id, anchors FROM items").fetchall()
+
     def pending_rows(self):
         """残っている予定を [(item_id, owed), ...] で返す。平常時は空。"""
         return [(r[0], r[1]) for r in
@@ -528,8 +541,8 @@ class BoxMaintenance:
 
     def stats(self) -> dict:
         """整理が要るかを判断するための数字(中身には触らない)。"""
-        boxes = self.vault.db.execute("SELECT COUNT(*) FROM boxes").fetchone()[0]
-        items = self.vault.db.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        n = self.vault.counts()
+        boxes, items = n["boxes"], n["items"]
         capacity = boxes * self.vault.sub_slots_per_box
         return {"boxes": boxes, "items": items, "capacity": capacity,
                 "fill": (items / capacity) if capacity else 0.0,
@@ -544,7 +557,8 @@ class BoxLinker:
     """対応表(糸): どのキーワードのアイテムかと、その場所(item_id)。
     リンクの側のアンカーと、探索カギの salt を持つ。断片そのものは持たない。"""
 
-    def __init__(self, path, read_only=False, shared_keyword_symbols=None):
+    def __init__(self, path, read_only=False, shared_keyword_symbols=None,
+                 shared=False):
         """read_only=True なら sqlite 自体が書き込みを拒む(既に在るファイルにのみ)。
 
         shared_keyword_symbols は、キーワード記号を共有するか(最適化)の設定。
@@ -555,12 +569,13 @@ class BoxLinker:
         """
         self.read_only = read_only
         if read_only:
-            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                                      check_same_thread=not shared)
             row = self.db.execute(
                 "SELECT v FROM meta WHERE k='shared_keyword_symbols'").fetchone()
             self.shared_keyword_symbols = (row is None) or row[0] == "1"
             return
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, check_same_thread=not shared)
         self.db.execute("PRAGMA secure_delete=ON")
         self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
         self.db.execute(
@@ -613,6 +628,15 @@ class BoxLinker:
     def delete_item(self, item_id: bytes):
         self.db.execute("DELETE FROM links WHERE item_id=?", (item_id,))
 
+    def all_rows(self):
+        """糸の全行 (kw_sym, seq, item_id, アンカーのJSON) を返す。照合に要る。"""
+        return self.db.execute(
+            "SELECT kw_sym, seq, item_id, anchors FROM links").fetchall()
+
+    def delete_row(self, kw_sym, seq) -> None:
+        """糸の1行だけ消す(何も無い先を指している行の片付けに要る)。"""
+        self.db.execute("DELETE FROM links WHERE kw_sym=? AND seq=?", (kw_sym, seq))
+
     def set_search_salt(self, purpose_sym, salt: bytes):
         self.db.execute(
             "INSERT INTO search_keys VALUES(?,?) "
@@ -657,8 +681,7 @@ def _stored_anchor_sym(vault, keys, item_id: bytes, sym: str) -> str:
 
 def _keyword_entry_keys(lex, keyword: str):
     """最適化ナシの時、そのキーワードに割り当てた記号の、語彙表での見出しを並べる。"""
-    prefix = f"{KW_PREFIX}{keyword}#"
-    return sorted(k for k in lex.map if k.startswith(prefix))
+    return sorted(lex.names(prefix=f"{KW_PREFIX}{keyword}#"))
 
 
 def _keyword_write_symbol(lex, keyword: str, shared: bool) -> str:
@@ -674,7 +697,7 @@ def _keyword_read_symbols(lex, keyword: str, shared: bool):
     if shared:
         sym = lex.symbol(KW_PREFIX + keyword)
         return [] if sym is None else [sym]
-    return [lex.map[k] for k in _keyword_entry_keys(lex, keyword)]
+    return [lex.symbol(k) for k in _keyword_entry_keys(lex, keyword)]
 
 
 def _require_purpose(lex, name: str) -> str:
@@ -770,20 +793,19 @@ class BoxPurposes:
         for name in (old_name, new_name):
             if name.startswith(KW_PREFIX):
                 raise ValueError(f"キーワードの見出しは用途ではない: {name}")
-        if old_name not in self.lex.map:
+        if self.lex.symbol(old_name) is None:
             raise ValueError(f"登録されていない目的ラベル: {old_name}")
-        if new_name in self.lex.map:
+        if self.lex.symbol(new_name) is not None:
             raise ValueError(
                 f"その名前は既に使われている: {new_name}"
                 "(上書きすると、別の用途の断片が読めてしまい、"
                 "上書きされた側の断片はどの名前からも引けなくなる)")
-        self.lex.map[new_name] = self.lex.map.pop(old_name)
-        self.lex._save()
+        self.lex.rename(old_name, new_name)
 
     def names(self):
         """用途の名前だけを返す。キーワードの見出し(kw:…)は混ぜない——混ぜると、
         用途の一覧を見るつもりの相手に、保管した人名を全部渡すことになるため。"""
-        return sorted(n for n in self.lex.map if not n.startswith(KW_PREFIX))
+        return sorted(self.lex.names(exclude_prefix=KW_PREFIX))
 
 
 class BoxKeyIssuer:
@@ -1063,10 +1085,8 @@ class BoxReconcile:
         anchor_gaps アンカーが箱と糸で食い違う [(item_id_hex, kw_sym, seq, 箱だけ, 糸だけ)]
         linkless    糸の行を1つも持たない断片の数(keywords なしなら正当なので、数だけ)
         """
-        items = {r[0]: r[1] for r in
-                 self.vault.db.execute("SELECT item_id, anchors FROM items").fetchall()}
-        rows = self.linker.db.execute(
-            "SELECT kw_sym, seq, item_id, anchors FROM links").fetchall()
+        items = dict(self.vault.all_anchors())
+        rows = self.linker.all_rows()
 
         per_item = {}
         for kw_sym, seq, item_id, la in rows:
@@ -1117,7 +1137,7 @@ class BoxReconcile:
 
     def drop_link(self, kw_sym: str, seq: int) -> None:
         """何も無い先を指す糸の行を消す(呼ぶ側が決めたときだけ)。"""
-        self.linker.db.execute("DELETE FROM links WHERE kw_sym=? AND seq=?", (kw_sym, seq))
+        self.linker.delete_row(kw_sym, seq)
         self.linker.commit()
 
     def clear_mark(self, item_id_hex: str) -> None:
@@ -1155,14 +1175,46 @@ class BoxStore:
                  sub_slots_per_box=None, wait=WAIT,
                  boxes_path=None, linker_path=None, lexicon_path=None, read_only=False,
                  shared_keyword_symbols=None, record_intent=None,
-                 anchor_placement=None):
+                 anchor_placement=None,
+                 boxes_at=None, linker_at=None, lexicon_at=None):
         """root を渡すと、その下に三つの置き場を並べる(手軽な既定の置き方)。
 
         三つを別々の場所に置き分けたい時は、boxes_path・linker_path・lexicon_path を
         個別に渡す(root と混ぜてもよい。渡したものが優先される)。別のディレクトリ、
         別のマウント、別のディスクに分けられる。
+
+        **置き場ごとに、手元のファイルか通信の先かを選べる。** boxes_at・linker_at・
+        lexicon_at に (host, port) を渡すと、その置き場は通信の先のものを使う
+        (place_service.py を参照)。渡さなければ手元のファイル。
+        通信に出した置き場の設定(寸法や anchor_placement)は、立てた側が既に決めて
+        いるので、こちらから渡すと食い違う——その組み合わせは断る。
         """
-        def place(explicit, name):
+        self.remote_at = {"boxes": boxes_at, "linker": linker_at, "lexicon": lexicon_at}
+        if any(self.remote_at.values()):
+            from .place_service import RemoteLexicon, RemoteLinker, RemoteVault
+            clash = {"boxes": {"sub_slot_size": sub_slot_size,
+                               "sub_slots_per_box": sub_slots_per_box,
+                               "record_intent": record_intent,
+                               "anchor_placement": anchor_placement},
+                     "linker": {"shared_keyword_symbols": shared_keyword_symbols},
+                     "lexicon": {}}
+            for which, args in clash.items():
+                if self.remote_at[which] is None:
+                    continue
+                bad = [k for k, v in args.items() if v is not None]
+                if bad:
+                    raise ValueError(
+                        f"{which} は通信の先にあるので、{bad} は渡せない"
+                        "(その設定は、置き場を立てた側が既に決めている)")
+            if read_only:
+                raise ValueError(
+                    "読み取り専用は置き場を開くときの指定なので、通信の先には渡せない"
+                    "(立てる側で --read-only を付けること)")
+
+        def place(explicit, name, which):
+            if self.remote_at[which] is not None:
+                host, port = self.remote_at[which]
+                return f"tcp://{host}:{port}"
             if explicit is not None:
                 return explicit
             if root is None:
@@ -1171,21 +1223,31 @@ class BoxStore:
                     "全部指定すること")
             return os.path.join(root, name)
 
-        self.paths = {"boxes": place(boxes_path, "boxes.db"),
-                      "linker": place(linker_path, "linker.db"),
-                      "lexicon": place(lexicon_path, "lexicon.json")}
+        self.paths = {"boxes": place(boxes_path, "boxes.db", "boxes"),
+                      "linker": place(linker_path, "linker.db", "linker"),
+                      "lexicon": place(lexicon_path, "lexicon.json", "lexicon")}
         if not read_only:
-            for p in self.paths.values():
-                os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+            for which, p in self.paths.items():
+                if self.remote_at[which] is None:
+                    os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
 
         self.wait = wait
         self.read_only = read_only
-        self.vault = BoxVault(self.paths["boxes"], sub_slot_size, sub_slots_per_box,
-                              read_only=read_only, record_intent=record_intent,
-                              anchor_placement=anchor_placement)
-        self.linker = BoxLinker(self.paths["linker"], read_only=read_only,
-                                shared_keyword_symbols=shared_keyword_symbols)
-        self.lex = Lexicon(self.paths["lexicon"], read_only=read_only)
+        if boxes_at is not None:
+            self.vault = RemoteVault(*boxes_at)
+        else:
+            self.vault = BoxVault(self.paths["boxes"], sub_slot_size, sub_slots_per_box,
+                                  read_only=read_only, record_intent=record_intent,
+                                  anchor_placement=anchor_placement)
+        if linker_at is not None:
+            self.linker = RemoteLinker(*linker_at)
+        else:
+            self.linker = BoxLinker(self.paths["linker"], read_only=read_only,
+                                    shared_keyword_symbols=shared_keyword_symbols)
+        if lexicon_at is not None:
+            self.lex = RemoteLexicon(*lexicon_at)
+        else:
+            self.lex = Lexicon(self.paths["lexicon"], read_only=read_only)
         self.keys = BoxKeys(master_key)
         # 区画の大きさは箱のファイルが持っている(2回目以降は渡さなくてよい)
         self.sub_slot_size = self.vault.sub_slot_size
@@ -1260,8 +1322,8 @@ class BoxStore:
         rewritten, unmatched = 0, []
 
         if self.vault.anchor_placement != "plain":
-            syms = [v for k, v in self.lex.map.items() if not k.startswith(KW_PREFIX)]
-            rows = self.vault.db.execute("SELECT item_id, anchors FROM items").fetchall()
+            syms = [self.lex.symbol(n) for n in self.lex.names(exclude_prefix=KW_PREFIX)]
+            rows = self.vault.all_anchors()
             for item_id, ia in rows:
                 old = json.loads(ia)
                 table = {self.keys.derive(b"anchor", item_id, sy.encode()).hex()[:16]: sy
