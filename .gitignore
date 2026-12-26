@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# 同梱しないモデルファイル(本体の NattoDB も未同梱。build で作る)
+natto_core/models/*.sqlite
