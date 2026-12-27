@@ -1204,7 +1204,7 @@ class BoxStore:
                  boxes_path=None, linker_path=None, lexicon_path=None, read_only=False,
                  shared_keyword_symbols=None, record_intent=None,
                  anchor_placement=None,
-                 boxes_at=None, linker_at=None, lexicon_at=None):
+                 boxes_at=None, linker_at=None, lexicon_at=None, timer=None):
         """root を渡すと、その下に三つの置き場を並べる(手軽な既定の置き方)。
 
         三つを別々の場所に置き分けたい時は、boxes_path・linker_path・lexicon_path を
@@ -1217,6 +1217,11 @@ class BoxStore:
         通信に出した置き場の設定(寸法や anchor_placement)は、立てた側が既に決めて
         いるので、こちらから渡すと食い違う——その組み合わせは断る。
         """
+        # タイマー(read() を持つもの。clocks.TimerClock / ClockSet など)。
+        # つなげば「今」はタイマーから決まり、呼ぶ側は時刻を渡せなくなる——両方を
+        # 許すと、呼ぶ側がタイマーを上書きできてしまい、待ちが意味を失うため。
+        # 本体 core.py の _now と同じ規則。
+        self.timer = timer
         self.remote_at = {"boxes": boxes_at, "linker": linker_at, "lexicon": lexicon_at}
         if any(self.remote_at.values()):
             from .place_service import RemoteLexicon, RemoteLinker, RemoteVault
@@ -1303,6 +1308,21 @@ class BoxStore:
                                   self.keys if blind else None)
         self.grant = BoxGrant(self.vault, self.linker, self.lex, self.keys, self.wait)
         self.eraser = BoxEraser(self.vault, self.linker, self.keys)
+
+    def _now(self, now):
+        """この箱の「今」。タイマーがつながっていれば、タイマーから。
+
+        タイマーで数えると、待ちは「積み上がった経過」になる。系が止まっている間は
+        進まないので、**待つべき時間を実際に待ったのか**を数えることになる(機械の
+        時刻で数えるのとは意味が違う)。
+        """
+        if self.timer is None:
+            if now is None:
+                raise ValueError("時刻を渡すか、タイマーをつなぐ")
+            return now
+        if now is not None:
+            raise ValueError("タイマーをつないだ箱では、時刻を渡せない")
+        return self.timer.read()
 
     def _check_key(self):
         """鍵が、この箱に記録されている照合値と合うかを見る。
@@ -1399,22 +1419,23 @@ class BoxStore:
         """全部入りの窓口なので、取り込んだ上で開封カギの発行まで行う(戻り値は開封カギ)。
         取り込みだけを分けたい時は、store.writer.put(...) を使う(item_id が返る)。"""
         self.keys.require()        # 受け取り証を出せないなら、書く前に止める
-        item_id_hex = self.writer.put(value, purpose, keywords, now)
+        item_id_hex = self.writer.put(value, purpose, keywords, self._now(now))
         return self.reader.issue_open_key(item_id_hex, purpose)
 
     def search(self, keyword, search_key, now=None):
-        return self.reader.search(keyword, search_key, now)
+        return self.reader.search(keyword, search_key, self._now(now))
 
-    def open(self, open_key, now=None): return self.reader.open(open_key, now)
+    def open(self, open_key, now=None): return self.reader.open(open_key, self._now(now))
 
-    def update(self, open_key, value, now=None): return self.reader.update(open_key, value, now)
+    def update(self, open_key, value, now=None):
+        return self.reader.update(open_key, value, self._now(now))
 
     def delete(self, open_key): return self.eraser.delete(open_key)
 
     def narrow(self, item_id_hex, purpose): return self.consent.narrow(item_id_hex, purpose)
 
     def widen(self, item_id_hex, purpose, now=None, side="both"):
-        return self.grant.widen(item_id_hex, purpose, now, side)
+        return self.grant.widen(item_id_hex, purpose, self._now(now), side)
 
     def shuffle(self): self.vault.shuffle()
 

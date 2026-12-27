@@ -1,7 +1,12 @@
 """時計。システム側が選べる部品。複数を並べて動かし、食い違いは記録する(止めない、直さない)。
 
 - 時計は部品: SystemClock(機械の時刻)、TimerClock(タイマーで経過を数える)、ManualClock(手で進める。テスト用)。
+  並べる時計は、原点を揃えること。TimerClock は base= で揃える(base=0 のまま機械の時刻と
+  並べると、原点が違うので毎回 MISMATCH になる)。
 - ClockSet は、複数の時計を並べて同時に読む。返す時刻は、選んだ1つの時計の値。選び直せる。
+- 食い違いは2通りで見る。MISMATCH は「今ずれているか」(値の差)、DRIFT は「進み方が違うか」
+  (前回からの進みの差)。原点が揃っていても速さが違う組み合わせは、DRIFT でその回に分かる。
+  DRIFT は稼働の中だけで比べる(再起動をまたぐと、止まっていたタイマーと進んだ時刻は必ずずれる)。
 - 記録は時計ごとに別のファイル(ハッシュの鎖)。各記録には、他の時計の記録の最新ハッシュも入る(預かり合う)。
   1つの記録だけを書き換える・末尾を切ると、他の記録に残った控えと合わなくなる。
 - 統一台帳は、普段は作らない。build_ledger を呼んだとき(孤児データの掃除のとき、など)だけ作る。
@@ -69,19 +74,63 @@ class TimerClock(Clock):
         return self.last
 
 
+def cross_check(root, names):
+    """時計の記録どうしを突き合わせて、食い違いを報告する(直さない)。
+
+    各記録には他の時計の記録の最新ハッシュが入っている(預かり合う)。削った記録は、
+    相手に残った控えと合わなくなる——それを探す。
+
+    **末尾だけを見てはいけない。** 削った後に read() を1回でも呼ぶと、両方に新しい行が
+    書かれて鎖が繋ぎ直され、末尾どうしは一致してしまう(実測で確認)。証拠は過去の控えに
+    残るので、全部を遡って突き合わせる。
+
+    返すもの(どれも「見つけたこと」であって、直した結果ではない):
+      chain_broken  鎖そのものが壊れている時計(途中の行の書き換え)
+      missing       相手が控えているのに、その記録に存在しないハッシュ
+                    [(控えた側, 控えられた側, ハッシュ, その行の値)]
+      tails         時計ごとの、今の末尾ハッシュ
+      counts        時計ごとの行数
+    """
+    paths = {n: os.path.join(root, f"{n}.jsonl") for n in names}
+    recs = {n: _lines(p) for n, p in paths.items()}
+    have = {n: {r["hash"] for r in rs} for n, rs in recs.items()}
+
+    chain_broken = [n for n, p in paths.items()
+                    if os.path.exists(p) and not audit.verify_audit(p)]
+
+    missing = []
+    for keeper, rs in recs.items():
+        for r in rs:
+            for kept, h in (r.get("peers") or {}).items():
+                if kept not in have or h == audit.ZERO:
+                    continue
+                if h not in have[kept]:
+                    missing.append((keeper, kept, h, r.get("t")))
+
+    return {"chain_broken": chain_broken, "missing": missing,
+            "tails": {n: audit.last_hash(p) for n, p in paths.items()},
+            "counts": {n: len(rs) for n, rs in recs.items()}}
+
+
 def _lines(path):
     p = Path(path)
     return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
 
 class ClockSet:
-    def __init__(self, root, clocks, select, tolerance=1.0):
+    def __init__(self, root, clocks, select, tolerance=1.0, drift_tolerance=None):
         if select not in clocks:
             raise KeyError(select)
         os.makedirs(root, exist_ok=True)
         self.clocks = dict(clocks)
         self.sel = select
         self.tol = tolerance
+        # 進み方のずれの許容。絶対値の許容とは別に持てる(省略すれば同じ値)。
+        self.drift_tol = tolerance if drift_tolerance is None else drift_tolerance
+        # 前回の読み(この稼働の中だけ。記録からは復元しない)。
+        # 開き直した直後は比べない——タイマーは止まっている間 進まないのに、機械の時刻は
+        # 進むので、再起動をまたぐと必ず大きくずれる。それは食い違いではない。
+        self.prev = None
         self.paths = {n: os.path.join(root, f"{n}.jsonl") for n in clocks}
         self.head = {n: audit.last_hash(p) for n, p in self.paths.items()}
         self.round = 0
@@ -112,6 +161,20 @@ class ClockSet:
         if spread > self.tol:
             for n in self.clocks:
                 self._write(n, {"t": vals[n], "op": "MISMATCH", "r": r, "spread": spread})
+
+        # 進み方のずれ。絶対値の比較は「今ずれているか」を見るので、原点が揃っていれば
+        # 速さの違いは差が許容を超えるまで気づけない。前回からの進みを比べると、
+        # 速さが違った時点で分かる。MISMATCH とは別の op で書く(絶対値の比較は
+        # そのままなので、既存の基準 M1〜M13 は変わらない)。
+        if self.prev is not None and len(vals) > 1:
+            delta = {n: vals[n] - self.prev[n] for n in vals if n in self.prev}
+            if len(delta) > 1:
+                drift = max(delta.values()) - min(delta.values())
+                if drift > self.drift_tol:
+                    for n in self.clocks:
+                        self._write(n, {"t": vals[n], "op": "DRIFT", "r": r,
+                                        "drift": drift, "delta": delta[n]})
+        self.prev = dict(vals)
         return vals[self.sel]
 
 

@@ -121,12 +121,21 @@ class TestBasics(Base):
 
 
 class TestSeparation(Base):
-    """三つの置き場に分かれていること。奪われてはいけないのは糸。"""
+    """三つの置き場に分かれていること。奪われてはいけないのは糸。
+
+    生のバイト列を走査する検査では、**短い名前を使わない**。区画の余白はランダムな
+    バイトで埋めてあり(断片の長さを隠すための防御)、2文字の名前は偶然そこに現れる。
+    実測: 300回のうち boxes.db に "P1" が3回(1.0%)、"P2" が1回。6文字の "tanaka" と
+    4文字の "taro" は0回。基準の意図は変えず、偶然で落ちない長さの名前で確かめる。
+    """
+
+    SCAN_PURPOSE = "scan-purpose-label"      # 走査用。偶然では現れない長さ
 
     def setUp(self):
         super().setUp()
+        self.store.register_purpose(self.SCAN_PURPOSE)
         for frag in ["minato", "1-2-3", "090", "1111", "2222"]:
-            self.store.put(frag.encode(), "P1", ["tanaka", "taro"], now=T0)
+            self.store.put(frag.encode(), self.SCAN_PURPOSE, ["tanaka", "taro"], now=T0)
         self.store.vault.commit()
         self.store.linker.commit()
 
@@ -134,9 +143,12 @@ class TestSeparation(Base):
         self.assertEqual(sorted(os.listdir(self.root)),
                          ["boxes.db", "lexicon.json", "linker.db"])
 
+    def scan_names(self):
+        return ["tanaka", "taro", self.SCAN_PURPOSE]
+
     def test_S2_box_file_has_no_keyword_or_purpose_names(self):
         raw = self.raw("boxes.db")
-        for name in ["tanaka", "taro", "P1", "P2"]:
+        for name in self.scan_names():
             self.assertNotIn(name.encode(), raw)
 
     def test_S3_box_file_holds_only_boxes_and_items(self):
@@ -161,7 +173,7 @@ class TestSeparation(Base):
 
     def test_S5_linker_file_holds_no_names(self):
         raw = self.raw("linker.db")
-        for name in ["tanaka", "taro", "P1"]:
+        for name in self.scan_names():
             self.assertNotIn(name.encode(), raw)
 
     def test_S6_box_file_alone_cannot_follow_the_thread(self):
@@ -175,13 +187,14 @@ class TestSeparation(Base):
         ただし断片そのものは入らない。"""
         with open(os.path.join(self.root, "lexicon.json"), encoding="utf-8") as f:
             lex = json.load(f)
-        self.assertEqual(set(lex), {"P1", "P2", "kw:tanaka", "kw:taro"})
+        self.assertEqual(set(lex),
+                         {"P1", "P2", self.SCAN_PURPOSE, "kw:tanaka", "kw:taro"})
         raw = self.raw("lexicon.json")
         for frag in ["minato", "090", "1111"]:
             self.assertNotIn(frag.encode(), raw)
 
     def test_S8_all_three_together_work(self):
-        sk = self.store.issue_search_key("P1")
+        sk = self.store.issue_search_key(self.SCAN_PURPOSE)
         self.assertEqual(len(self.store.search("tanaka", sk, now=T0)), 5)
 
 
