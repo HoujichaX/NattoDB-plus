@@ -16,6 +16,12 @@
     だった——shutdown は待ち受けを止めるだけで、既に繋がっている相手は切らない
     (実測で確認)。切れた状態そのもので測る形に直した。
  N8 順番に通す: つながりが複数あっても、置き場に触るのは1件ずつ。
+ N12 長い手順の待ち時間切れ: 待ちきれずに切れたら、何が起きたか(向こう側ではまだ
+     走っているかもしれないこと、繋ぎ直す必要があること)が判る形で止まる。
+ N13 切れたつながりは使い回さない: 待ち時間切れの後に呼ぶと、遅れて届いた答えを
+     次の呼び出しの答えとして返さずに断る。
+ N14 待ち時間は伸ばせる: set_timeout で伸ばせば、長い手順も通る。
+ N15 相手が消えたとき: サーバーは騒がずに終い、次のつながりを受けられる。
 """
 
 import os
@@ -208,6 +214,76 @@ class TestRemotePlaces(Base):
             for c in clients:
                 c.close()
             rx.close()
+
+
+class TestLongVerbs(Base):
+    """compact のように長くかかる手順を、通信の先で動かしたとき。"""
+
+    SERVE = ("vault",)
+
+    def fill(self, n=3000):
+        """隙間を作って、compact に時間がかかる状態にする。"""
+        st = BoxStore(master_key=self.mk, boxes_path=os.path.join(self.root, "boxes.db"),
+                      linker_path=os.path.join(self.root, "linker.db"),
+                      lexicon_path=os.path.join(self.root, "lexicon.json"))
+        keys = [st.put(f"v{i:05d}".encode(), "P1", ["kw"], now=T0) for i in range(n)]
+        for k in keys[::3]:
+            st.delete(k)
+        st.close()
+
+    def test_N12_a_timeout_says_what_happened(self):
+        self.fill()
+        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        try:
+            with self.assertRaises(ConnectionError) as cm:
+                rv.compact()
+            msg = str(cm.exception)
+            self.assertIn("待ち時間切れ", msg)
+            self.assertIn("まだ走っている", msg)        # 向こう側の状態について触れる
+            self.assertIn("繋ぎ直す", msg)
+        finally:
+            rv.close()
+
+    def test_N13_a_dead_link_is_not_reused(self):
+        """遅れて届いた答えを、次の呼び出しの答えにしない。"""
+        self.fill()
+        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        try:
+            with self.assertRaises(ConnectionError):
+                rv.compact()
+            self.assertTrue(rv.dead)
+            with self.assertRaises(ConnectionError) as cm:
+                rv.counts()                              # 中身のある答えを返させない
+            self.assertIn("もう使えない", str(cm.exception))
+        finally:
+            rv.close()
+
+    def test_N14_the_timeout_can_be_raised(self):
+        self.fill()
+        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        try:
+            rv.set_timeout(120)
+            rv.compact()
+            rv.commit()
+            self.assertIsNone(rv.dead)
+            self.assertEqual(rv.counts()["items"], 2000)
+        finally:
+            rv.close()
+
+    def test_N15_the_server_survives_a_client_that_walked_away(self):
+        """相手が消えても、次のつながりを受けられる。"""
+        self.fill(n=300)
+        gone = RemoteVault(*self.addr["vault"], timeout=0.05)
+        try:
+            gone.compact()
+        except ConnectionError:
+            pass
+        gone.close()
+        again = RemoteVault(*self.addr["vault"], timeout=60)
+        try:
+            self.assertEqual(again.counts()["items"], 200)
+        finally:
+            again.close()
 
 
 class TestOnlyBoxRemote(Base):

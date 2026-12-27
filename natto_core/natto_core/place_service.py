@@ -100,17 +100,22 @@ def serve(place, kind: str, rfile, wfile, lock=None) -> None:
     lock を渡すと、1件ずつ順番に通す。置き場は sqlite の接続1つなので、
     つながりが複数あっても同時には触らせない。
     """
-    for line in rfile:
-        line = line.strip()
-        if not line:
-            continue
-        if lock is None:
-            out = handle_line(place, kind, line)
-        else:
-            with lock:
+    try:
+        for line in rfile:
+            line = line.strip()
+            if not line:
+                continue
+            if lock is None:
                 out = handle_line(place, kind, line)
-        wfile.write((out + "\n").encode("utf-8"))
-        wfile.flush()
+            else:
+                with lock:
+                    out = handle_line(place, kind, line)
+            wfile.write((out + "\n").encode("utf-8"))
+            wfile.flush()
+    except (ConnectionError, BrokenPipeError):
+        # 相手が待ちきれずに消えることはある(長い手順で起きる)。騒がずに終う。
+        # 手順そのものは、既に走り終わっているかもしれない——そこは相手に判らない。
+        return
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -155,25 +160,49 @@ class RemotePlace:
 
     def __init__(self, host, port, timeout=30.0):
         self.host, self.port = host, port
+        self.timeout = timeout
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.rfile = self.sock.makefile("rb")
         self.wfile = self.sock.makefile("wb")
         self.calls = 0                       # 往復の回数(測るため)
+        self.dead = None                     # 使えなくなった理由(使えるうちは None)
         for k, v in self._call(SETTINGS_VERB).items():
             setattr(self, k, v)
 
     def _call(self, verb, *args, **kwargs):
+        if self.dead:
+            raise ConnectionError(
+                f"{self.kind} の置き場とのつながりは、もう使えない: {self.dead}")
         self.calls += 1
         req = {"verb": verb, "args": _enc(list(args)), "kwargs": _enc(kwargs)}
-        self.wfile.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        self.wfile.flush()
-        line = self.rfile.readline()
+        try:
+            self.wfile.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+            line = self.rfile.readline()
+        except (TimeoutError, socket.timeout, OSError) as e:
+            # 待ち時間切れの後は、このつながりを使い回せない——遅れて届いた答えを、
+            # 次の呼び出しの答えとして読んでしまうため。印を付けて、以後は断る。
+            self.dead = (f"{verb} が {self.timeout} 秒で待ち時間切れになった"
+                         f"({type(e).__name__})。向こう側ではまだ走っているかもしれない。"
+                         "繋ぎ直すこと。長くかかる手順(compact など)には "
+                         "timeout を長く取るか set_timeout() を使う")
+            raise ConnectionError(f"{self.kind} の置き場: {self.dead}") from e
         if not line:
+            self.dead = "相手が切った"
             raise ConnectionError(f"{self.kind} の置き場との通信が切れた")
         res = json.loads(line.decode("utf-8"))
         if "err" in res:
             raise RuntimeError(f"{self.kind} の置き場: {res['err']}")
         return _dec(res["ok"])
+
+    def set_timeout(self, seconds):
+        """待ち時間を変える。compact のように長くかかる手順の前に伸ばす。
+
+        伸ばさずに切れると、つながりが使えなくなる(向こう側は走り続けるので、
+        遅れて届く答えと、次の呼び出しの答えが入れ替わってしまうため)。
+        """
+        self.timeout = seconds
+        self.sock.settimeout(seconds)
 
     def __getattr__(self, name):
         if name in VERBS[type(self).kind]:
