@@ -22,6 +22,8 @@
      次の呼び出しの答えとして返さずに断る。
  N14 待ち時間は伸ばせる: set_timeout で伸ばせば、長い手順も通る。
  N15 相手が消えたとき: サーバーは騒がずに終い、次のつながりを受けられる。
+ N16 向こう側は走り切る: 待ち時間が切れても、手順は向こう側で終わっていることがある
+     (だからエラーで「まだ走っているかもしれない」と告げる)。
 """
 
 import os
@@ -29,6 +31,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -216,24 +219,54 @@ class TestRemotePlaces(Base):
             rx.close()
 
 
-class TestLongVerbs(Base):
-    """compact のように長くかかる手順を、通信の先で動かしたとき。"""
+class TestLongVerbs(unittest.TestCase):
+    """長くかかる手順を、通信の先で動かしたとき。
 
-    SERVE = ("vault",)
+    当初は compact を遅い手順として使っていたが、compact を直して速くなったので
+    (索引を足して 2万件 10.6秒 → 0.34秒)、わざと待ち時間を切らせる前提が崩れた。
+    基準は変えず、時間のかかり方はここで作る——測りたいのは通信の側の振る舞いで、
+    どの手順が遅いかではないため。
+    """
 
-    def fill(self, n=3000):
-        """隙間を作って、compact に時間がかかる状態にする。"""
-        st = BoxStore(master_key=self.mk, boxes_path=os.path.join(self.root, "boxes.db"),
-                      linker_path=os.path.join(self.root, "linker.db"),
-                      lexicon_path=os.path.join(self.root, "lexicon.json"))
-        keys = [st.put(f"v{i:05d}".encode(), "P1", ["kw"], now=T0) for i in range(n)]
-        for k in keys[::3]:
-            st.delete(k)
-        st.close()
+    class _Slow:
+        """呼ぶと止まる置き場(通信の振る舞いだけを見るため)。"""
+        read_only = False
+        anchor_placement = "plain"
+        sub_slot_size = 20
+        sub_slots_per_box = 12
+        sub_payload_max = 19
+        record_intent = True
+        key_check = None
+
+        def __init__(self, seconds=3.0):
+            self.seconds = seconds
+            self.finished = 0
+
+        def compact(self):
+            time.sleep(self.seconds)
+            self.finished += 1
+
+        def counts(self):
+            return {"boxes": 1, "items": 2}
+
+        def commit(self):
+            pass
+
+    def setUp(self):
+        self.place = self._Slow()
+        self.server = PlaceServer(self.place, "vault")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addr = {"vault": self.server.address}
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def fill(self, n=0):
+        pass
 
     def test_N12_a_timeout_says_what_happened(self):
-        self.fill()
-        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        rv = RemoteVault(*self.addr["vault"], timeout=0.2)
         try:
             with self.assertRaises(ConnectionError) as cm:
                 rv.compact()
@@ -246,8 +279,7 @@ class TestLongVerbs(Base):
 
     def test_N13_a_dead_link_is_not_reused(self):
         """遅れて届いた答えを、次の呼び出しの答えにしない。"""
-        self.fill()
-        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        rv = RemoteVault(*self.addr["vault"], timeout=0.2)
         try:
             with self.assertRaises(ConnectionError):
                 rv.compact()
@@ -259,21 +291,18 @@ class TestLongVerbs(Base):
             rv.close()
 
     def test_N14_the_timeout_can_be_raised(self):
-        self.fill()
-        rv = RemoteVault(*self.addr["vault"], timeout=0.05)
+        rv = RemoteVault(*self.addr["vault"], timeout=0.2)
         try:
             rv.set_timeout(120)
-            rv.compact()
-            rv.commit()
+            rv.compact()                              # 伸ばせば通る
             self.assertIsNone(rv.dead)
-            self.assertEqual(rv.counts()["items"], 2000)
+            self.assertEqual(rv.counts()["items"], 2)
         finally:
             rv.close()
 
     def test_N15_the_server_survives_a_client_that_walked_away(self):
         """相手が消えても、次のつながりを受けられる。"""
-        self.fill(n=300)
-        gone = RemoteVault(*self.addr["vault"], timeout=0.05)
+        gone = RemoteVault(*self.addr["vault"], timeout=0.2)
         try:
             gone.compact()
         except ConnectionError:
@@ -281,9 +310,21 @@ class TestLongVerbs(Base):
         gone.close()
         again = RemoteVault(*self.addr["vault"], timeout=60)
         try:
-            self.assertEqual(again.counts()["items"], 200)
+            self.assertEqual(again.counts()["items"], 2)
         finally:
             again.close()
+
+    def test_N16_the_verb_may_have_finished_on_the_other_side(self):
+        """待ち時間が切れても、向こう側では走り終わっていることがある。
+        だからエラーで「まだ走っているかもしれない」と告げている。"""
+        rv = RemoteVault(*self.addr["vault"], timeout=0.2)
+        try:
+            with self.assertRaises(ConnectionError):
+                rv.compact()
+        finally:
+            rv.close()
+        time.sleep(self.place.seconds + 0.5)
+        self.assertEqual(self.place.finished, 1)      # 切れた後に走り終わっている
 
 
 class TestOnlyBoxRemote(Base):

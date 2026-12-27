@@ -222,6 +222,13 @@ class BoxVault:
             # 成功したら消すので、平常時は空。残っているのは「落ちた分」だけ。
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS pending(item_id BLOB PRIMARY KEY, owed INTEGER)")
+            # items は item_id で引く作りなので、box_id からは引けない。compact が
+            # 1回の移動ごとに「この箱のこの区画は、どの断片か」を聞くのに、断片の表を
+            # 全部読んでいた(2万件で のべ2億3千万行。実測で確認)。
+            # この索引は item_id → box_id の対応から作られるもので、ファイルに既に
+            # 入っている以上のことは何も足さない(盗んだ側が得るものは変わらない)。
+            self.db.execute("CREATE INDEX IF NOT EXISTS items_by_box "
+                            "ON items(box_id, sub_slot)")
 
         raw_meta = {k: v for k, v in self.db.execute("SELECT k, v FROM meta")}
         placement_stored = raw_meta.pop("anchor_placement", None)
@@ -468,11 +475,25 @@ class BoxVault:
     # --- 箱内コンパクション: スカスカな箱同士の中身をまとめ直し、空になった箱を消す ---
     def compact(self):
         """空き区画の多い箱から順に、中身を他の箱へ移せるだけ移す。
-        移しきれて空になった箱は消す(物理位置が空く)。移せなかった分はその箱に残す。"""
+        移しきれて空になった箱は消す(物理位置が空く)。移せなかった分はその箱に残す。
+
+        移し先は、空きのある箱からランダムに選ぶ(置き場所を散らすため。ここを
+        「最初に見つかった箱」にすると置き場所が読めるようになるので、選び方は変えない)。
+        ただし**候補を毎回読み直さない**: 以前は断片を1つ移すたびに箱の表を全部
+        走査していて、1万件で のべ144万行を読んで2秒かかっていた(実測)。
+        compact の間だけ候補を手元に持ち、箱が埋まったり空いたりしたら更新する。
+        """
         rows = self.db.execute(
             "SELECT box_id, occupied_mask FROM boxes WHERE occupied_mask<>0 AND occupied_mask<>?",
             (self.full_mask,)).fetchall()
         rows.sort(key=lambda r: bin(r[1]).count("1"))  # 立っているビットが少ない箱から
+
+        # 空きのある箱の一覧(compact の間だけ手元に持つ)。満杯の箱は入っていない。
+        # 並び(集合ではなく)で持つ: random.choice を一定時間で済ませるため。
+        # 集合にして毎回 sorted すると、それ自体が箱の数に比例して、二乗の伸びが残る
+        # (実測で確認した)。
+        room = [r[0] for r in self.db.execute(
+            "SELECT box_id FROM boxes WHERE occupied_mask<>?", (self.full_mask,))]
 
         for box_id, _ in rows:
             row = self.db.execute("SELECT occupied_mask, payload FROM boxes WHERE box_id=?",
@@ -480,8 +501,11 @@ class BoxVault:
             if row is None:
                 continue
             mask, payload = row
+            # 自分自身は移し先にしない。一覧から外しておけば、1件ごとに除く必要がない。
+            if box_id in room:
+                room.remove(box_id)
             for sub_slot in [i for i in range(self.sub_slots_per_box) if mask & (1 << i)]:
-                dest = self._room_box(exclude=box_id)
+                dest = random.choice(room) if room else None
                 if dest is None:
                     break
                 item = self.db.execute(
@@ -498,6 +522,8 @@ class BoxVault:
                                 (dest_mask | (1 << dest_sub), dest_payload, dest))
                 self.db.execute("UPDATE items SET box_id=?, sub_slot=? WHERE item_id=?",
                                 (dest, dest_sub, item[0]))
+                if dest_mask | (1 << dest_sub) == self.full_mask:
+                    room.remove(dest)               # 満杯になったので候補から外す
                 mask &= ~(1 << sub_slot)
                 payload = self._clear_sub(payload, sub_slot)
 
@@ -506,6 +532,8 @@ class BoxVault:
             else:
                 self.db.execute("UPDATE boxes SET occupied_mask=?, payload=? WHERE box_id=?",
                                 (mask, payload, box_id))
+                if mask != self.full_mask:
+                    room.append(box_id)             # まだ空きがあるので戻す
         self.db.commit()
 
     def commit(self):
